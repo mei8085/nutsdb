@@ -41,9 +41,9 @@ func (fm *FileIORWManager) ReadAt(b []byte, off int64) (n int, err error) {
 // Sync commits the current contents of the file to stable storage.
 // Typically, this means flushing the file system's in-memory copy
 // of recently written data to disk.
-// `Sync` is a wrapper of the *File.Sync.
+// `Sync` is a wrapper of the *File.Sync, using fdatasync where available.
 func (fm *FileIORWManager) Sync() (err error) {
-	return fm.Fd.Sync()
+	return syncFileData(fm.Fd)
 }
 
 // Release is a wrapper around the reduceUsing method

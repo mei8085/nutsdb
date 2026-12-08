@@ -66,12 +66,24 @@ func (e *Entry) Size() int64 {
 //	| uint32| uint64  |uint32 |  uint32 | uint16  | uint32| uint16 | uint16 |uint64 | uint64 | []byte | []byte |
 //	|----------------------------------------------------------------------------------------------------------|
 func (e *Entry) Encode() []byte {
+	return e.encodeWithStatus(e.Meta.Status)
+}
+
+// EncodeWithStatus returns the encoded entry with the given status instead of
+// the current one. The status is encoded as a single byte varint for both
+// Committed and UnCommitted, so the result has the same length as Encode and
+// can be used to flip a commit mark in place.
+func (e *Entry) EncodeWithStatus(status DataStatus) []byte {
+	return e.encodeWithStatus(status)
+}
+
+func (e *Entry) encodeWithStatus(status DataStatus) []byte {
 	keySize := e.Meta.KeySize
 	valueSize := e.Meta.ValueSize
 
 	buf := make([]byte, MaxEntryHeaderSize+keySize+valueSize)
 
-	index := e.setEntryHeaderBuf(buf)
+	index := e.setEntryHeaderBufWithStatus(buf, status)
 	copy(buf[index:], e.Key)
 	index += int(keySize)
 	copy(buf[index:], e.Value)
@@ -87,6 +99,10 @@ func (e *Entry) Encode() []byte {
 
 // setEntryHeaderBuf sets the entry header buff.
 func (e *Entry) setEntryHeaderBuf(buf []byte) int {
+	return e.setEntryHeaderBufWithStatus(buf, e.Meta.Status)
+}
+
+func (e *Entry) setEntryHeaderBufWithStatus(buf []byte, status DataStatus) int {
 	index := 4
 
 	index += binary.PutUvarint(buf[index:], e.Meta.Timestamp)
@@ -94,7 +110,7 @@ func (e *Entry) setEntryHeaderBuf(buf []byte) int {
 	index += binary.PutUvarint(buf[index:], uint64(e.Meta.ValueSize))
 	index += binary.PutUvarint(buf[index:], uint64(e.Meta.Flag))
 	index += binary.PutUvarint(buf[index:], uint64(e.Meta.TTL))
-	index += binary.PutUvarint(buf[index:], uint64(e.Meta.Status))
+	index += binary.PutUvarint(buf[index:], uint64(status))
 	index += binary.PutUvarint(buf[index:], uint64(e.Meta.Ds))
 	index += binary.PutUvarint(buf[index:], e.Meta.TxID)
 	index += binary.PutUvarint(buf[index:], e.Meta.BucketId)

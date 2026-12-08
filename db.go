@@ -384,30 +384,28 @@ func (db *DB) commitTransaction(tx *Tx) error {
 }
 
 func (db *DB) writeRequests(reqs []*request) error {
-	var err error
 	if len(reqs) == 0 {
 		return nil
 	}
 
-	done := func(err error) {
-		for _, r := range reqs {
-			r.Err = err
-			r.Wg.Done()
-		}
-	}
+	var firstErr error
 
+	// Each request is committed independently and reported with its own
+	// result. A failure must not be attributed to unrelated transactions
+	// batched along with it: the batches are an implementation detail of
+	// grouping writes, not a shared transaction.
 	for _, req := range reqs {
-		tx := req.tx
+		cerr := db.commitTransaction(req.tx)
 
-		cerr := db.commitTransaction(tx)
+		req.Err = cerr
+		req.Wg.Done()
 
-		if cerr != nil {
-			err = cerr
+		if cerr != nil && firstErr == nil {
+			firstErr = cerr
 		}
 	}
 
-	done(err)
-	return err
+	return firstErr
 }
 
 // MaxBatchCount returns max possible entries in batch
@@ -438,8 +436,9 @@ func (db *DB) doWrites() {
 	pendingCh := make(chan struct{}, 1)
 	writeRequests := func(reqs []*request) {
 		if err := db.writeRequests(reqs); err != nil {
+			// The failing transactions already received their errors through
+			// their request; the writer keeps serving the remaining requests.
 			utils.GetLogger().Printf("writeRequests fail, err=%v", err)
-			panic(err)
 		}
 		<-pendingCh
 	}
@@ -594,12 +593,25 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 				Fid:   fID,
 				Off:   off,
 			}
-			if dataInTx.TxId == 0 {
+
+			// Entries are buffered per transaction and replayed only once the
+			// terminating entry carries the Committed mark. A transaction whose
+			// commit was not confirmed (sync error or crash) therefore never
+			// becomes visible after reopen, while the following transaction is
+			// still buffered from its very first entry.
+			if dataInTx.TxId == 0 || dataInTx.IsSameTx(entryWhenRecovery) {
+				if dataInTx.TxId == 0 {
+					dataInTx.StartOff = off
+				}
 				dataInTx.AppendEntry(entryWhenRecovery)
 				dataInTx.TxId = entry.Meta.TxID
+			} else {
+				// Entries belong to a different, unfinished transaction: they
+				// are dead data and must be discarded as a whole.
+				dataInTx.Reset()
 				dataInTx.StartOff = off
-			} else if dataInTx.IsSameTx(entryWhenRecovery) {
 				dataInTx.AppendEntry(entryWhenRecovery)
+				dataInTx.TxId = entry.Meta.TxID
 			}
 
 			if entry.Meta.Status == Committed {
@@ -608,12 +620,6 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 					return err
 				}
 				dataInTx.Reset()
-				dataInTx.StartOff = off
-			}
-
-			if !dataInTx.IsSameTx(entryWhenRecovery) {
-				dataInTx.Reset()
-				dataInTx.StartOff = off
 			}
 
 			off += entry.Size()
@@ -690,6 +696,12 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 		}
 
 		if hintEntry == nil {
+			continue
+		}
+
+		// Only committed entries are replayable; uncommitted ones belong to a
+		// transaction that was never confirmed.
+		if hintEntry.Status != Committed {
 			continue
 		}
 

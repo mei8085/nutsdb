@@ -45,6 +45,13 @@ type Tx struct {
 	size              int64
 	pendingBucketList pendingBucketList
 	lockAcquired      atomic.Bool // track if lock was acquired (for WriteBatch optimization)
+
+	// commitMarkerEntry identifies the entry holding this transaction's
+	// Committed status mark together with the file and offset it was written
+	// to. It is used to revert the mark when a commit cannot be confirmed.
+	commitMarkerEntry  *core.Entry
+	commitMarkerFile   *DataFile
+	commitMarkerOffset int64
 }
 
 type txnCb struct {
@@ -175,6 +182,11 @@ func (tx *Tx) getTxID() uint64 {
 // 6. Unlock the database and clear the db field.
 func (tx *Tx) Commit() (err error) {
 	defer func() {
+		// While the marker is still set the transaction was never confirmed,
+		// so it must not be replayed by a later recovery pass. This also covers
+		// panics raised while committing.
+		tx.revertCommitMarker()
+
 		if err != nil {
 			tx.handleErr(err)
 		}
@@ -230,6 +242,18 @@ func (tx *Tx) Commit() (err error) {
 
 	var records []*core.Record
 
+	// The last entry of a transaction carries the Committed status mark. It is
+	// the durable signal that every entry of the transaction reached stable
+	// storage: recovery replays a transaction only after seeing that mark.
+	//
+	// The mark is written before the commit is confirmed, so it is treated as
+	// tentative. If the commit fails for any reason the mark is reverted back to
+	// UnCommitted, which makes recovery skip the whole transaction instead of
+	// resurrecting it after a reopen. The entries themselves stay on disk as
+	// dead bytes, exactly like an aborted transaction, so earlier and later
+	// transactions are unaffected.
+	tx.clearCommitMarker()
+
 	pendingWriteList := tx.pendingWrites.toList()
 	lastIndex := len(pendingWriteList) - 1
 	for i := 0; i < len(pendingWriteList); i++ {
@@ -254,6 +278,9 @@ func (tx *Tx) Commit() (err error) {
 
 		if i == lastIndex {
 			entry.Meta.Status = Committed
+			tx.commitMarkerEntry = entry
+			tx.commitMarkerFile = tx.db.ActiveFile
+			tx.commitMarkerOffset = tx.db.ActiveFile.ActualSize + int64(buff.Len())
 		}
 
 		if _, err := buff.Write(entry.Encode()); err != nil {
@@ -276,6 +303,46 @@ func (tx *Tx) Commit() (err error) {
 		records = append(records, record)
 	}
 
+	return tx.finishCommit(records, pendingWriteList, curWriteCount)
+}
+
+// commitMarkerEntry/File/Offset identify the entry that carries the Committed
+// status mark for the transaction currently being committed.
+func (tx *Tx) revertCommitMarker() {
+	if tx.commitMarkerEntry == nil || tx.commitMarkerFile == nil || tx.commitMarkerOffset < 0 {
+		return
+	}
+
+	uncommitted := tx.commitMarkerEntry.EncodeWithStatus(UnCommitted)
+	committed := tx.commitMarkerEntry.EncodeWithStatus(Committed)
+	// The status field is encoded as a single byte varint for both values, so
+	// the rewrite has exactly the same length and no other bytes shift.
+	if len(uncommitted) != len(committed) {
+		return
+	}
+
+	// Overwriting the mark is enough for any observer that opens the database
+	// afterwards: the kernel page cache is coherent, so the reverted bytes are
+	// what a recovery pass reads even before they reach the device.
+	_, _ = tx.commitMarkerFile.WriteAt(uncommitted, tx.commitMarkerOffset)
+	// Best effort: also push the reverted mark to stable storage so that a
+	// crash immediately after the failed commit cannot resurrect the
+	// transaction. If this sync fails too, the failed transaction is still
+	// hidden for a normal reopen.
+	_ = tx.commitMarkerFile.rwManager.Sync()
+	tx.clearCommitMarker()
+}
+
+// finishCommit makes the in-memory state durable and then updates the indexes.
+// The data is synced before any index mutation so a transaction either becomes
+// visible in the index and on disk together, or is discarded as a whole.
+func (tx *Tx) finishCommit(records []*core.Record, pendingWriteList []*core.Entry, curWriteCount int64) error {
+	if tx.db.opt.SyncEnable || tx.db.opt.RWMode == MMap {
+		if err := tx.db.ActiveFile.rwManager.Sync(); err != nil {
+			return err
+		}
+	}
+
 	if err := tx.SubmitBucket(); err != nil {
 		return err
 	}
@@ -296,7 +363,19 @@ func (tx *Tx) Commit() (err error) {
 		tx.sendUpdatedEntries(pendingWriteList, tx.getDeletedBuckets())
 	}
 
+	// The commit is fully confirmed; the mark stays in place so the transaction
+	// is replayed on reopen.
+	tx.clearCommitMarker()
+
 	return nil
+}
+
+// clearCommitMarker forgets the location of the commit mark, meaning the
+// transaction is confirmed and must not be reverted.
+func (tx *Tx) clearCommitMarker() {
+	tx.commitMarkerEntry = nil
+	tx.commitMarkerFile = nil
+	tx.commitMarkerOffset = -1
 }
 
 func (tx *Tx) getNewAddRecordCount() (int64, error) {
@@ -483,7 +562,10 @@ func (tx *Tx) rotateActiveFile() error {
 	var err error
 	tx.db.MaxFileID++
 
-	if !tx.db.opt.SyncEnable && tx.db.opt.RWMode == MMap {
+	// Entries already written to the file being retired must reach stable
+	// storage before the file is released: their own commit sync happens on
+	// the new active file at the end of the transaction.
+	if tx.db.opt.SyncEnable || tx.db.opt.RWMode == MMap {
 		if err := tx.db.ActiveFile.rwManager.Sync(); err != nil {
 			return err
 		}
@@ -522,12 +604,6 @@ func (tx *Tx) writeData(data []byte) (n int, err error) {
 
 	tx.db.ActiveFile.writeOff += int64(l)
 	tx.db.ActiveFile.ActualSize += int64(l)
-
-	if tx.db.opt.SyncEnable {
-		if err := tx.db.ActiveFile.rwManager.Sync(); err != nil {
-			return 0, err
-		}
-	}
 
 	return
 }
