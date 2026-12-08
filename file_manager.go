@@ -1,6 +1,10 @@
 package nutsdb
 
-import "github.com/nutsdb/nutsdb/internal/fileio"
+import (
+	"fmt"
+
+	"github.com/nutsdb/nutsdb/internal/fileio"
+)
 
 // RWMode represents the read and write mode.
 type RWMode int
@@ -12,6 +16,18 @@ const (
 	// MMap represents the read and write mode using mmap.
 	MMap
 )
+
+// String returns the human-readable name of the read/write mode.
+func (m RWMode) String() string {
+	switch m {
+	case FileIO:
+		return "FileIO"
+	case MMap:
+		return "MMap"
+	default:
+		return fmt.Sprintf("RWMode(%d)", int(m))
+	}
+}
 
 // FileManager holds the fd cache and file-related operations go through the manager to obtain the file processing object
 type FileManager struct {

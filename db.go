@@ -145,7 +145,11 @@ func open(opt Options) (*DB, error) {
 	}
 
 	if err := db.buildIndexes(); err != nil {
-		return nil, fmt.Errorf("db.buildIndexes error: %s", err)
+		// buildIndexes runs before the StatusManager/components are created,
+		// so only release the resources already acquired at this stage
+		// (file lock, fd cache and the bucket store). The returned DB is nil.
+		db.releaseInitResources()
+		return nil, fmt.Errorf("db.buildIndexes error: %w", err)
 	}
 
 	if db.opt.EnableWatch {
@@ -316,6 +320,22 @@ func (db *DB) release() error {
 	}
 
 	return nil
+}
+
+// releaseInitResources releases the resources acquired before buildIndexes
+// runs (directory file lock, file descriptor cache and bucket metadata
+// store). It is used when Open fails during index/recovery initialization,
+// before the StatusManager and background components exist.
+func (db *DB) releaseInitResources() {
+	if db.bucketMgr != nil {
+		_ = db.bucketMgr.Close()
+	}
+	if db.fm != nil {
+		_ = db.fm.Close()
+	}
+	if db.flock != nil && db.flock.Locked() {
+		_ = db.flock.Unlock()
+	}
 }
 
 func (db *DB) getValueByRecord(record *core.Record) ([]byte, error) {
@@ -539,10 +559,20 @@ func (db *DB) getMaxFileIDAndFileIDs() (maxFileID int64, dataFileIds []int64) {
 	return maxFileID, dataFileIds
 }
 
-func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
+// parseDataFiles scans the given data files and rebuilds the in-memory
+// indexes. It returns the recovered write offset of the active file
+// (db.MaxFileID): the end of the last complete committed transaction after
+// any unfinished tail has been discarded and the file truncated.
+//
+// Crash recovery rules:
+//   - a record frame that is physically incomplete at the tail (truncated
+//     header/payload or a declared length beyond the file) is an unfinished
+//     append: the tail is discarded and the file is truncated to the last
+//     validated Committed record boundary;
+//   - a complete frame that fails CRC/metadata validation is internal
+//     corruption and aborts Open; it is never treated as a discardable tail.
+func (db *DB) parseDataFiles(dataFileIds []int64) (activeEnd int64, err error) {
 	var (
-		off      int64
-		f        *fileRecovery
 		fID      int64
 		dataInTx core.DataInTx
 	)
@@ -569,24 +599,49 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 		return nil
 	}
 
-	readEntriesFromFile := func() error {
+	// scanFile scans one data file with the strict streaming scanner.
+	scanFile := func(scanner *dataFileScanner) (fileEnd int64, scanErr error) {
+		// lastCommittedEnd is the offset immediately after the most recent
+		// fully validated record carrying the Committed status. It is the
+		// durable recovery point for this file.
+		var lastCommittedEnd int64
+
 		for {
-			entry, err := f.readEntry(off)
-			if err != nil {
-				// whatever which logic branch it will choose, we will release the fd.
-				_ = f.release()
-				if errors.Is(err, io.EOF) || errors.Is(err, ErrIndexOutOfBound) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrEntryZero) || errors.Is(err, core.ErrHeaderSizeOutOfBounds) {
-					break
-				}
-				if off >= db.opt.SegmentSize {
-					break
+			entry, off, readErr := scanner.Next()
+			if readErr != nil {
+				if isTailIncomplete(readErr) {
+					var tailErr *tailIncompleteError
+					_ = errors.As(readErr, &tailErr)
+					badOff := off
+					reason := readErr.Error()
+					if tailErr != nil {
+						badOff = tailErr.offset
+						reason = tailErr.reason
+					}
+
+					// Merge files are owned by the merge recovery pipeline;
+					// a torn merge tail only stops the scan there. User data
+					// files (including the active file) are truncated to the
+					// last complete commit so the unfinished append is gone
+					// before new writes resume.
+					if !IsMergeFile(fID) {
+						logRecoveryTailDiscard(scanner.path, badOff, lastCommittedEnd, reason)
+						if truncErr := scanner.truncateTo(lastCommittedEnd); truncErr != nil {
+							return 0, fmt.Errorf("truncate incomplete tail of %s at %d: %w", scanner.path, lastCommittedEnd, truncErr)
+						}
+						return lastCommittedEnd, nil
+					}
+					return lastCommittedEnd, nil
 				}
 
-				return err
-			}
+				if errors.Is(readErr, io.EOF) {
+					// Clean end of file / zero padding. off is the end of
+					// the last consumed frame.
+					return off, nil
+				}
 
-			if entry == nil {
-				break
+				// CRC/metadata corruption or a real I/O error: reject Open.
+				return 0, readErr
 			}
 
 			entryWhenRecovery := &core.EntryWhenRecovery{
@@ -603,32 +658,22 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 			}
 
 			if entry.Meta.Status == Committed {
-				err := parseDataInTx()
-				if err != nil {
-					return err
+				if err := parseDataInTx(); err != nil {
+					return 0, err
 				}
 				dataInTx.Reset()
 				dataInTx.StartOff = off
+				lastCommittedEnd = off + entry.Size()
 			}
 
 			if !dataInTx.IsSameTx(entryWhenRecovery) {
 				dataInTx.Reset()
 				dataInTx.StartOff = off
 			}
-
-			off += entry.Size()
 		}
-
-		if fID == db.MaxFileID {
-			db.ActiveFile.ActualSize = off
-			db.ActiveFile.writeOff = off
-		}
-
-		return nil
 	}
 
 	for _, dataID := range dataFileIds {
-		off = 0
 		fID = dataID
 
 		// Try to load hint file first if enabled
@@ -641,22 +686,29 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 			}
 		}
 
-		// Fall back to scanning data file
+		// Fall back to scanning data file with crash-recovery semantics.
 		dataPath := getDataPath(fID, db.opt.Dir)
-		f, err = newFileRecovery(dataPath, db.opt.BufferSizeOfRecovery)
+		scanner, err := newDataFileScanner(dataPath, db.opt.BufferSizeOfRecovery)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		err = readEntriesFromFile()
-		if err != nil {
-			return err
+
+		fileEnd, scanErr := scanFile(scanner)
+		if closeErr := scanner.close(); closeErr != nil && scanErr == nil {
+			scanErr = closeErr
 		}
-		_ = f.release()
+		if scanErr != nil {
+			return 0, scanErr
+		}
+
+		if fID == db.MaxFileID {
+			activeEnd = fileEnd
+		}
 	}
 
 	// compute the valid record count and save it in db.RecordCount
 	db.RecordCount, err = db.getRecordCount()
-	return
+	return activeEnd, err
 }
 
 // loadHintFile loads a single hint file and rebuilds indexes
@@ -1012,17 +1064,33 @@ func (db *DB) buildIndexes() (err error) {
 	// init db.ActiveFile
 	db.MaxFileID = maxFileID
 
+	if len(dataFileIds) == 0 {
+		// No data files yet: just create/preallocate the active file.
+		return db.setActiveFile()
+	}
+
+	// Recover and scan data files BEFORE opening the active file through the
+	// file manager. The active file is preallocated/truncated to
+	// SegmentSize by GetDataFile, which would mask a real tail truncation
+	// with zero padding and turn an unfinished append into a CRC failure.
+	// parseDataFiles performs crash-tail discard/truncation and returns the
+	// recovered write offset of the active file.
+	activeEnd, err := db.parseDataFiles(dataFileIds)
+	if err != nil {
+		return err
+	}
+
 	// set ActiveFile
 	if err = db.setActiveFile(); err != nil {
-		return
+		return err
 	}
 
-	if len(dataFileIds) == 0 {
-		return
-	}
+	// Resume appending at the last complete committed boundary (the tail has
+	// already been truncated away when necessary).
+	db.ActiveFile.ActualSize = activeEnd
+	db.ActiveFile.writeOff = activeEnd
 
-	// build hint index
-	return db.parseDataFiles(dataFileIds)
+	return nil
 }
 
 func (db *DB) createRecordByModeWithFidAndOff(fid int64, off uint64, entry *core.Entry) *core.Record {

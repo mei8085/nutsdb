@@ -36,10 +36,18 @@ func newFileRecovery(path string, bufSize int) (fr *fileRecovery, err error) {
 
 // readEntry will read an Entry from disk.
 func (fr *fileRecovery) readEntry(off int64) (e *core.Entry, err error) {
+	if off < 0 || off > fr.size {
+		return nil, ErrIndexOutOfBound
+	}
+
 	var size int64 = core.MaxEntryHeaderSize
 	// Since core.MaxEntryHeaderSize may be larger than the actual Header, it needs to be calculated
 	if off+size > fr.size {
 		size = fr.size - off
+	}
+	if size < core.MinEntryHeaderSize {
+		// Not even a minimum header remains: the tail is an incomplete write.
+		return nil, io.ErrUnexpectedEOF
 	}
 
 	buf := make([]byte, size)
@@ -48,15 +56,21 @@ func (fr *fileRecovery) readEntry(off int64) (e *core.Entry, err error) {
 		return nil, err
 	}
 
-	_, err = fr.fd.Read(buf)
-	if err != nil {
+	n, err := fr.fd.Read(buf)
+	if err != nil && err != io.EOF {
 		return nil, err
+	}
+	if n < len(buf) {
+		buf = buf[:n]
 	}
 
 	e = new(core.Entry)
 	headerSize, err := e.ParseMeta(buf)
 	if err != nil {
 		return nil, err
+	}
+	if headerSize <= 0 || int(headerSize) > len(buf) {
+		return nil, core.ErrHeaderSizeOutOfBounds
 	}
 
 	if e.IsZero() {
@@ -67,15 +81,18 @@ func (fr *fileRecovery) readEntry(off int64) (e *core.Entry, err error) {
 	remainingBuf := buf[headerSize:]
 
 	payloadSize := e.Meta.PayloadSize()
+	if payloadSize < 0 || payloadSize > int64(fr.size) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	dataBuf := make([]byte, payloadSize)
-	excessSize := size - headerSize
+	excessSize := int64(len(remainingBuf))
 
 	if payloadSize <= excessSize {
 		copy(dataBuf, remainingBuf[:payloadSize])
 	} else {
 		copy(dataBuf, remainingBuf)
 		_, err := fr.fd.Read(dataBuf[excessSize:])
-		if err != nil {
+		if err != nil && err != io.EOF {
 			return nil, err
 		}
 	}
