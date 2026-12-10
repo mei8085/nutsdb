@@ -14,6 +14,7 @@ type fileRecovery struct {
 	reader *bufio.Reader
 	size   int64
 	closed bool
+	hdrBuf []byte // reusable scratch for the entry header read
 }
 
 func newFileRecovery(path string, bufSize int) (fr *fileRecovery, err error) {
@@ -42,7 +43,12 @@ func (fr *fileRecovery) readEntry(off int64) (e *core.Entry, err error) {
 		size = fr.size - off
 	}
 
-	buf := make([]byte, size)
+	// Reuse one header-sized buffer across reads of this file. ParseMeta only
+	// extracts scalar fields from it, so the buffer must not outlive this call.
+	if int64(cap(fr.hdrBuf)) < size {
+		fr.hdrBuf = make([]byte, size)
+	}
+	buf := fr.hdrBuf[:size]
 	_, err = fr.fd.Seek(off, 0)
 	if err != nil {
 		return nil, err

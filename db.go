@@ -680,6 +680,7 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 	}()
 
 	// Read all hint entries and build indexes
+	hintEntriesRead := 0
 	for {
 		hintEntry, err := reader.Read()
 		if err != nil {
@@ -692,6 +693,7 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 		if hintEntry == nil {
 			continue
 		}
+		hintEntriesRead++
 
 		// Check if bucket exists
 		bucketId := hintEntry.BucketId
@@ -756,6 +758,13 @@ func (db *DB) loadHintFile(fid int64) (bool, error) {
 		}
 
 		db.KeyCount++
+	}
+
+	// A hint file that yielded no decodable entries (for example a zero-length
+	// file left by a crash before the hint collector flushed its tail) must not
+	// make parseDataFiles skip the authoritative data file scan.
+	if hintEntriesRead == 0 {
+		return false, nil
 	}
 
 	return true, nil

@@ -66,16 +66,30 @@ func (e *Entry) Size() int64 {
 //	| uint32| uint64  |uint32 |  uint32 | uint16  | uint32| uint16 | uint16 |uint64 | uint64 | []byte | []byte |
 //	|----------------------------------------------------------------------------------------------------------|
 func (e *Entry) Encode() []byte {
-	keySize := e.Meta.KeySize
-	valueSize := e.Meta.ValueSize
+	return e.EncodeTo(nil)
+}
 
-	buf := make([]byte, MaxEntryHeaderSize+keySize+valueSize)
+// EncodeTo encodes the entry into buf, growing it when its capacity is too
+// small, and returns the encoded slice. The returned slice aliases buf's
+// backing array, so callers must finish using it (e.g. write it to disk)
+// before encoding another entry into the same buffer. This lets hot paths
+// such as merge reuse one encode buffer across many entries and avoid a
+// per-entry allocation.
+func (e *Entry) EncodeTo(buf []byte) []byte {
+	keySize := int(e.Meta.KeySize)
+	valueSize := int(e.Meta.ValueSize)
+
+	needed := MaxEntryHeaderSize + keySize + valueSize
+	if cap(buf) < needed {
+		buf = make([]byte, 0, needed)
+	}
+	buf = buf[:needed]
 
 	index := e.setEntryHeaderBuf(buf)
 	copy(buf[index:], e.Key)
-	index += int(keySize)
+	index += keySize
 	copy(buf[index:], e.Value)
-	index += int(valueSize)
+	index += valueSize
 
 	buf = buf[:index]
 
