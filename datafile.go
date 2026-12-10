@@ -57,10 +57,19 @@ func NewDataFile(path string, rwManager fileio.RWManager) *DataFile {
 // ReadEntry returns entry at the given off(offset).
 // payloadSize = bucketSize + keySize + valueSize
 func (df *DataFile) ReadEntry(off int, payloadSize int64) (e *core.Entry, err error) {
+	// Reject out-of-range offsets (e.g. a corrupted hint position) before the
+	// size clamp below could go negative and make[] panic.
+	if off < 0 || int64(off) > df.rwManager.Size() {
+		return nil, ErrIndexOutOfBound
+	}
+
 	size := core.MaxEntryHeaderSize + payloadSize
 	// Since core.MaxEntryHeaderSize + payloadSize may be larger than the actual entry size, it needs to be calculated
 	if int64(off)+size > df.rwManager.Size() {
 		size = df.rwManager.Size() - int64(off)
+	}
+	if size < 0 {
+		return nil, ErrIndexOutOfBound
 	}
 	buf := make([]byte, size)
 

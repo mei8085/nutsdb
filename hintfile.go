@@ -62,6 +62,7 @@ type HintEntry struct {
 	Ds        uint16
 	DataPos   uint64
 	FileID    int64
+	TxID      uint64
 	Key       []byte
 }
 
@@ -78,6 +79,7 @@ func newHintEntryFromEntry(entry *core.Entry, fileID int64, offset uint64) *Hint
 		Ds:        meta.Ds,
 		DataPos:   offset,
 		FileID:    fileID,
+		TxID:      meta.TxID,
 		Key:       append([]byte(nil), entry.Key...),
 	}
 }
@@ -97,6 +99,7 @@ func (h *HintEntry) Size() int64 {
 	size += utils.UvarintSize(uint64(h.Ds))
 	size += utils.UvarintSize(h.DataPos)
 	size += utils.VarintSize(h.FileID)
+	size += utils.UvarintSize(h.TxID)
 	size += keySize
 
 	return int64(size)
@@ -120,6 +123,7 @@ func (h *HintEntry) Encode() []byte {
 	index += binary.PutUvarint(buf[index:], uint64(h.Ds))
 	index += binary.PutUvarint(buf[index:], h.DataPos)
 	index += binary.PutVarint(buf[index:], h.FileID)
+	index += binary.PutUvarint(buf[index:], h.TxID)
 
 	copy(buf[index:], h.Key)
 	index += keySize
@@ -204,6 +208,13 @@ func (h *HintEntry) Decode(buf []byte) error {
 	}
 	index += n
 	h.FileID = fileID
+
+	txID, n := binary.Uvarint(buf[index:])
+	if n <= 0 {
+		return ErrHintFileCorrupted
+	}
+	index += n
+	h.TxID = txID
 
 	if len(buf) < index+int(h.KeySize) {
 		return ErrHintFileCorrupted
@@ -315,6 +326,10 @@ func (r *HintFileReader) Read() (*HintEntry, error) {
 		return nil, err
 	}
 	entry.FileID = fileID
+
+	if entry.TxID, err = readUvarint(); err != nil {
+		return nil, err
+	}
 
 	if entry.KeySize > 0 {
 		entry.Key = make([]byte, entry.KeySize)

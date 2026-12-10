@@ -540,12 +540,203 @@ func (db *DB) getMaxFileIDAndFileIDs() (maxFileID int64, dataFileIds []int64) {
 }
 
 func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
-	var (
-		off      int64
-		f        *fileRecovery
-		fID      int64
-		dataInTx core.DataInTx
-	)
+	for _, dataID := range dataFileIds {
+		fID := dataID
+
+		if db.opt.EnableHintFile {
+			// Hint files are a best-effort accelerator derived from the data log.
+			// readHintFileEntries stages the whole file without touching the index,
+			// so a corrupt/truncated hint can be discarded cleanly.
+			hintEntries, readErr := db.readHintFileEntries(fID)
+			if readErr != nil {
+				utils.GetLogger().Printf("Warning: hint file for data file %d is corrupted or truncated (%v); recovering from data log", fID, readErr)
+				hintEntries = nil
+			}
+			// recoverDataFileWithHint falls back to a full data scan when there is
+			// no usable hint or the hint anchor does not match the data log.
+			if err = db.recoverDataFileWithHint(fID, hintEntries); err != nil {
+				return err
+			}
+			continue
+		}
+
+		// Hint acceleration disabled: scan the data file directly.
+		if err = db.scanDataFile(fID, 0); err != nil {
+			return err
+		}
+	}
+
+	// compute the valid record count and save it in db.RecordCount
+	db.RecordCount, err = db.getRecordCount()
+	return
+}
+
+// readHintFileEntries reads and fully decodes a hint file without touching the
+// database index. A missing hint file returns (nil, nil). A non-nil error means
+// the hint is truncated/corrupt; the returned entries (if any) must be discarded
+// by the caller.
+func (db *DB) readHintFileEntries(fid int64) (entries []*HintEntry, err error) {
+	hintPath := getHintPath(fid, db.opt.Dir)
+
+	if _, statErr := os.Stat(hintPath); statErr != nil {
+		if os.IsNotExist(statErr) {
+			return nil, nil
+		}
+		return nil, statErr
+	}
+
+	reader := &HintFileReader{}
+	if err = reader.Open(hintPath); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := reader.Close(); closeErr != nil {
+			utils.GetLogger().Printf("Warning: failed to close hint file reader %s: %v", hintPath, closeErr)
+		}
+	}()
+
+	for {
+		hintEntry, readErr := reader.Read()
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return entries, nil
+			}
+			return entries, readErr
+		}
+		if hintEntry != nil {
+			entries = append(entries, hintEntry)
+		}
+	}
+}
+
+// recoverDataFileWithHint rebuilds the index for one data file seeded by its
+// hint entries. Hint files are snapshots taken at merge time, while the data
+// log may keep receiving appends afterwards (the legacy merge output file can
+// become the active file again). The bytes after the hint snapshot boundary
+// are therefore replayed from the data log so that recovery with a hint yields
+// exactly the same dataset and counters as a full data scan.
+func (db *DB) recoverDataFileWithHint(fID int64, hintEntries []*HintEntry) error {
+	dataPath := getDataPath(fID, db.opt.Dir)
+	fr, err := newFileRecovery(dataPath, db.opt.BufferSizeOfRecovery)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fr.release() }()
+
+	// Hint entries are written in data-log offset order. The last entry anchors
+	// the end of the snapshot; its on-disk size gives the first unreplayed offset.
+	tailOff := int64(0)
+	if len(hintEntries) > 0 {
+		last := hintEntries[len(hintEntries)-1]
+		anchor, anchorErr := fr.readEntry(int64(last.DataPos))
+		if anchorErr != nil || anchor == nil {
+			// The hint does not anchor to a valid data entry (corrupt, truncated
+			// at an unexpected position, or from a different log). No index state
+			// has been modified yet: scan the whole data file instead.
+			utils.GetLogger().Printf("Warning: hint anchor for data file %d is invalid (%v); falling back to full data log recovery", fID, anchorErr)
+			return db.scanDataLog(fr, fID, 0)
+		}
+		tailOff = int64(last.DataPos) + anchor.Size()
+	}
+
+	// Apply the validated hint prefix to the indexes.
+	for _, hintEntry := range hintEntries {
+		db.applyHintEntry(fID, hintEntry)
+	}
+
+	// Replay entries appended after the hint snapshot.
+	return db.scanDataLog(fr, fID, tailOff)
+}
+
+// applyHintEntry rebuilds a single index record from a hint entry. It mirrors
+// the per-entry semantics of a data-log scan; entries whose bucket is gone or
+// whose referenced value cannot be read are skipped, just as during scanning.
+func (db *DB) applyHintEntry(fid int64, hintEntry *HintEntry) {
+	if hintEntry == nil {
+		return
+	}
+
+	bucketId := hintEntry.BucketId
+	if _, err := db.bucketMgr.GetBucketById(bucketId); errors.Is(err, ErrBucketNotExist) {
+		return // Bucket was deleted; its entries are ignored during recovery.
+	}
+
+	// Create a record from hint entry. The file id is the one owning the hint
+	// file/path so DataPos always resolves inside this data log.
+	record := core.NewRecord()
+	record.WithKey(hintEntry.Key).
+		WithFileId(fid).
+		WithDataPos(hintEntry.DataPos).
+		WithValueSize(hintEntry.ValueSize).
+		WithTimestamp(hintEntry.Timestamp).
+		WithTTL(hintEntry.TTL).
+		WithTxID(hintEntry.TxID)
+
+	// Create an entry from hint entry.
+	entry := core.NewEntry()
+	entry.WithKey(hintEntry.Key)
+
+	meta := core.NewMetaData()
+	meta.WithBucketId(hintEntry.BucketId).
+		WithKeySize(hintEntry.KeySize).
+		WithValueSize(hintEntry.ValueSize).
+		WithTimeStamp(hintEntry.Timestamp).
+		WithTTL(hintEntry.TTL).
+		WithFlag(hintEntry.Flag).
+		WithStatus(hintEntry.Status).
+		WithDs(hintEntry.Ds).
+		WithTxID(hintEntry.TxID)
+	entry.WithMeta(meta)
+
+	// In HintKeyValAndRAMIdxMode, load the value from the data file.
+	if db.opt.EntryIdxMode == HintKeyValAndRAMIdxMode {
+		value, err := db.getValueByRecord(record)
+		if err != nil {
+			// If the value cannot be loaded this entry cannot be indexed in
+			// value-in-RAM mode; skip it and keep recovery going.
+			return
+		}
+		entry.WithValue(value)
+		record.WithValue(value)
+	} else if db.opt.EntryIdxMode == HintKeyAndRAMIdxMode {
+		// In HintKeyAndRAMIdxMode, Set/SortedSet also need the value because it
+		// participates in the internal member identity.
+		if hintEntry.Ds == DataStructureSet || hintEntry.Ds == DataStructureSortedSet {
+			value, err := db.getValueByRecord(record)
+			if err != nil {
+				return
+			}
+			entry.WithValue(value)
+			// record.Value stays unset: only the index build needs entry.Value.
+		}
+	}
+
+	if err := db.buildIdxes(record, entry); err != nil {
+		return
+	}
+
+	db.KeyCount++
+}
+
+// scanDataFile opens a data file and replays its log from startOff.
+func (db *DB) scanDataFile(fID int64, startOff int64) error {
+	dataPath := getDataPath(fID, db.opt.Dir)
+	fr, err := newFileRecovery(dataPath, db.opt.BufferSizeOfRecovery)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = fr.release() }()
+
+	return db.scanDataLog(fr, fID, startOff)
+}
+
+// scanDataLog replays committed entries from off onward using an already opened
+// fileRecovery reader. Multi-entry transactions are grouped by TxID and applied
+// only when their committed marker is encountered, matching ordinary recovery.
+// It also restores the active file write offset for the current max user file
+// so post-recovery appends do not overwrite existing log bytes.
+func (db *DB) scanDataLog(f *fileRecovery, fID int64, off int64) error {
+	var dataInTx core.DataInTx
 
 	parseDataInTx := func() error {
 		for _, entry := range dataInTx.Es {
@@ -559,206 +750,69 @@ func (db *DB) parseDataFiles(dataFileIds []int64) (err error) {
 
 			record := db.createRecordByModeWithFidAndOff(entry.Fid, uint64(entry.Off), &entry.Entry)
 
-			if err = db.buildIdxes(record, &entry.Entry); err != nil {
+			if err := db.buildIdxes(record, &entry.Entry); err != nil {
 				return err
 			}
 
 			db.KeyCount++
-
 		}
 		return nil
 	}
 
-	readEntriesFromFile := func() error {
-		for {
-			entry, err := f.readEntry(off)
-			if err != nil {
-				// whatever which logic branch it will choose, we will release the fd.
-				_ = f.release()
-				if errors.Is(err, io.EOF) || errors.Is(err, ErrIndexOutOfBound) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrEntryZero) || errors.Is(err, core.ErrHeaderSizeOutOfBounds) {
-					break
-				}
-				if off >= db.opt.SegmentSize {
-					break
-				}
-
-				return err
+	for {
+		entry, err := f.readEntry(off)
+		if err != nil {
+			// whatever which logic branch it will choose, we will release the fd by the caller.
+			if errors.Is(err, io.EOF) || errors.Is(err, ErrIndexOutOfBound) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, ErrEntryZero) || errors.Is(err, core.ErrHeaderSizeOutOfBounds) {
+				break
 			}
-
-			if entry == nil {
+			if off >= db.opt.SegmentSize {
 				break
 			}
 
-			entryWhenRecovery := &core.EntryWhenRecovery{
-				Entry: *entry,
-				Fid:   fID,
-				Off:   off,
-			}
-			if dataInTx.TxId == 0 {
-				dataInTx.AppendEntry(entryWhenRecovery)
-				dataInTx.TxId = entry.Meta.TxID
-				dataInTx.StartOff = off
-			} else if dataInTx.IsSameTx(entryWhenRecovery) {
-				dataInTx.AppendEntry(entryWhenRecovery)
-			}
-
-			if entry.Meta.Status == Committed {
-				err := parseDataInTx()
-				if err != nil {
-					return err
-				}
-				dataInTx.Reset()
-				dataInTx.StartOff = off
-			}
-
-			if !dataInTx.IsSameTx(entryWhenRecovery) {
-				dataInTx.Reset()
-				dataInTx.StartOff = off
-			}
-
-			off += entry.Size()
-		}
-
-		if fID == db.MaxFileID {
-			db.ActiveFile.ActualSize = off
-			db.ActiveFile.writeOff = off
-		}
-
-		return nil
-	}
-
-	for _, dataID := range dataFileIds {
-		off = 0
-		fID = dataID
-
-		// Try to load hint file first if enabled
-		if db.opt.EnableHintFile {
-			hintLoaded, _ := db.loadHintFile(fID)
-
-			if hintLoaded {
-				// Hint file loaded successfully, skip scanning data file
-				continue
-			}
-		}
-
-		// Fall back to scanning data file
-		dataPath := getDataPath(fID, db.opt.Dir)
-		f, err = newFileRecovery(dataPath, db.opt.BufferSizeOfRecovery)
-		if err != nil {
 			return err
 		}
-		err = readEntriesFromFile()
-		if err != nil {
-			return err
-		}
-		_ = f.release()
-	}
 
-	// compute the valid record count and save it in db.RecordCount
-	db.RecordCount, err = db.getRecordCount()
-	return
-}
-
-// loadHintFile loads a single hint file and rebuilds indexes
-func (db *DB) loadHintFile(fid int64) (bool, error) {
-	hintPath := getHintPath(fid, db.opt.Dir)
-
-	// Check if hint file exists
-	if _, err := os.Stat(hintPath); os.IsNotExist(err) {
-		return false, nil // Hint file doesn't exist, need to scan data file
-	}
-
-	reader := &HintFileReader{}
-	if err := reader.Open(hintPath); err != nil {
-		return false, nil
-	}
-	defer func() {
-		if err := reader.Close(); err != nil {
-			// Log error but don't fail the operation
-			utils.GetLogger().Printf("Warning: failed to close hint file reader: %v", err)
-		}
-	}()
-
-	// Read all hint entries and build indexes
-	for {
-		hintEntry, err := reader.Read()
-		if err != nil {
-			if err == io.EOF {
-				break // End of file
-			}
-			return false, nil
+		if entry == nil {
+			break
 		}
 
-		if hintEntry == nil {
-			continue
+		entryWhenRecovery := &core.EntryWhenRecovery{
+			Entry: *entry,
+			Fid:   fID,
+			Off:   off,
+		}
+		if dataInTx.TxId == 0 {
+			dataInTx.AppendEntry(entryWhenRecovery)
+			dataInTx.TxId = entry.Meta.TxID
+			dataInTx.StartOff = off
+		} else if dataInTx.IsSameTx(entryWhenRecovery) {
+			dataInTx.AppendEntry(entryWhenRecovery)
 		}
 
-		// Check if bucket exists
-		bucketId := hintEntry.BucketId
-		if _, err := db.bucketMgr.GetBucketById(bucketId); errors.Is(err, ErrBucketNotExist) {
-			continue // Skip if bucket doesn't exist
-		}
-
-		// Create a record from hint entry
-		record := core.NewRecord()
-		record.WithKey(hintEntry.Key).
-			WithFileId(hintEntry.FileID).
-			WithDataPos(hintEntry.DataPos).
-			WithValueSize(hintEntry.ValueSize).
-			WithTimestamp(hintEntry.Timestamp).
-			WithTTL(hintEntry.TTL).
-			WithTxID(0) // TxID is not stored in hint file
-
-		// Create an entry from hint entry
-		entry := core.NewEntry()
-		entry.WithKey(hintEntry.Key)
-
-		// Create metadata
-		meta := core.NewMetaData()
-		meta.WithBucketId(hintEntry.BucketId).
-			WithKeySize(hintEntry.KeySize).
-			WithValueSize(hintEntry.ValueSize).
-			WithTimeStamp(hintEntry.Timestamp).
-			WithTTL(hintEntry.TTL).
-			WithFlag(hintEntry.Flag).
-			WithStatus(hintEntry.Status).
-			WithDs(hintEntry.Ds).
-			WithTxID(0) // TxID is not stored in hint file
-
-		entry.WithMeta(meta)
-
-		// In HintKeyValAndRAMIdxMode, we need to load the value from data file
-		if db.opt.EntryIdxMode == HintKeyValAndRAMIdxMode {
-			value, err := db.getValueByRecord(record)
+		if entry.Meta.Status == Committed {
+			err := parseDataInTx()
 			if err != nil {
-				// If we can't load the value, we can't use this entry in HintKeyValAndRAMIdxMode
-				// Skip this entry and continue
-				continue
+				return err
 			}
-			entry.WithValue(value)
-			record.WithValue(value)
-		} else if db.opt.EntryIdxMode == HintKeyAndRAMIdxMode {
-			// In HintKeyAndRAMIdxMode, for Set data structure, we also need to load the value
-			// because Set uses value hash as the key in its internal map structure
-			if hintEntry.Ds == DataStructureSet || hintEntry.Ds == DataStructureSortedSet {
-				value, err := db.getValueByRecord(record)
-				if err != nil {
-					continue
-				}
-				entry.WithValue(value)
-				// Don't set record.WithValue for HintKeyAndRAMIdxMode, as we only need it for index building
-			}
+			dataInTx.Reset()
+			dataInTx.StartOff = off
 		}
 
-		// Build indexes
-		if err := db.buildIdxes(record, entry); err != nil {
-			continue
+		if !dataInTx.IsSameTx(entryWhenRecovery) {
+			dataInTx.Reset()
+			dataInTx.StartOff = off
 		}
 
-		db.KeyCount++
+		off += entry.Size()
 	}
 
-	return true, nil
+	if fID == db.MaxFileID && db.ActiveFile != nil {
+		db.ActiveFile.ActualSize = off
+		db.ActiveFile.writeOff = off
+	}
+
+	return nil
 }
 
 func (db *DB) getRecordCount() (int64, error) {

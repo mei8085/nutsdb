@@ -36,6 +36,13 @@ func newFileRecovery(path string, bufSize int) (fr *fileRecovery, err error) {
 
 // readEntry will read an Entry from disk.
 func (fr *fileRecovery) readEntry(off int64) (e *core.Entry, err error) {
+	// Guard against offsets outside the file (e.g. a corrupted hint carrying a
+	// bogus DataPos). Without this the size clamp below could become negative
+	// and make[] panic. Callers treat ErrIndexOutOfBound as end-of-log.
+	if off < 0 || off > fr.size {
+		return nil, ErrIndexOutOfBound
+	}
+
 	var size int64 = core.MaxEntryHeaderSize
 	// Since core.MaxEntryHeaderSize may be larger than the actual Header, it needs to be calculated
 	if off+size > fr.size {
