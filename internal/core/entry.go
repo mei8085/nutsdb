@@ -71,6 +71,25 @@ func (e *Entry) Encode() []byte {
 
 	buf := make([]byte, MaxEntryHeaderSize+keySize+valueSize)
 
+	return e.encodeInto(buf)
+}
+
+// EncodeInto reuses the provided scratch buffer instead of allocating a new
+// one. The buffer is grown only when it cannot hold the full entry. The
+// returned slice aliases buf's backing array, so callers must consume the bytes
+// before reusing the buffer for another entry.
+func (e *Entry) EncodeInto(buf []byte) []byte {
+	need := MaxEntryHeaderSize + int(e.Meta.KeySize) + int(e.Meta.ValueSize)
+	if cap(buf) < need {
+		buf = make([]byte, need)
+	}
+	return e.encodeInto(buf[:cap(buf)])
+}
+
+func (e *Entry) encodeInto(buf []byte) []byte {
+	keySize := e.Meta.KeySize
+	valueSize := e.Meta.ValueSize
+
 	index := e.setEntryHeaderBuf(buf)
 	copy(buf[index:], e.Key)
 	index += int(keySize)

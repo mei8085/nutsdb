@@ -697,7 +697,7 @@ func TestMergeV2CommitCollectorFailure(t *testing.T) {
 	}
 
 	entry := createTestEntry(bucketID, key, value, DataDeleteFlag, Committed, Persistent, timestamp, 1, DataStructureBTree)
-	if err := job.writeEntry(entry); err != nil {
+	if err := job.writeEntry(entry, entry.Key); err != nil {
 		t.Fatalf("writeEntry: %v", err)
 	}
 
@@ -1227,12 +1227,11 @@ func TestMergeV2CommitPhaseBlocking(t *testing.T) {
 			defer job.db.mu.Unlock()
 
 			// Phase 1: Write all hints
-			for _, entry := range job.lookup {
-				if entry == nil {
-					continue
-				}
-				if entry.collector != nil && entry.hint != nil {
-					if e := entry.collector.Add(entry.hint); e != nil {
+			for i := range job.lookup {
+				entry := &job.lookup[i]
+				if collector := job.collectorFor(entry.fileID); collector != nil {
+					hint := entry.asHintEntry(job.keyOf(entry))
+					if e := collector.Add(&hint); e != nil {
 						err = fmt.Errorf("failed to add hint to collector: %w", e)
 						return
 					}
@@ -1240,11 +1239,8 @@ func TestMergeV2CommitPhaseBlocking(t *testing.T) {
 			}
 
 			// Phase 2: Update in-memory indexes
-			for _, entry := range job.lookup {
-				if entry == nil {
-					continue
-				}
-				job.applyLookup(entry)
+			for i := range job.lookup {
+				job.applyLookup(&job.lookup[i])
 			}
 
 			// Update manifest
@@ -1336,7 +1332,7 @@ func TestMergeV2WriteEntryHashesSetAndSortedSet(t *testing.T) {
 
 	setValue := []byte("set-value")
 	setEntry := createTestEntry(1, []byte("set-key"), setValue, DataSetFlag, Committed, Persistent, uint64(time.Now().Unix()), 1, DataStructureSet)
-	if err := job.writeEntry(setEntry); err != nil {
+	if err := job.writeEntry(setEntry, setEntry.Key); err != nil {
 		t.Fatalf("writeEntry set: %v", err)
 	}
 
@@ -1346,13 +1342,13 @@ func TestMergeV2WriteEntryHashesSetAndSortedSet(t *testing.T) {
 
 	expectedSetHash := fnv.New32a()
 	_, _ = expectedSetHash.Write(setValue)
-	if !job.lookup[0].hasValueHash || job.lookup[0].valueHash != expectedSetHash.Sum32() {
+	if !job.lookup[0].memberHashed() || job.lookup[0].valueHash != expectedSetHash.Sum32() {
 		t.Fatalf("set lookup should contain value hash")
 	}
 
 	sortedValue := []byte("sorted-value")
 	sortedEntry := createTestEntry(2, []byte("sorted-key"), sortedValue, DataZAddFlag, Committed, Persistent, uint64(time.Now().Unix()), 2, DataStructureSortedSet)
-	if err := job.writeEntry(sortedEntry); err != nil {
+	if err := job.writeEntry(sortedEntry, sortedEntry.Key); err != nil {
 		t.Fatalf("writeEntry sorted set: %v", err)
 	}
 
@@ -1363,7 +1359,7 @@ func TestMergeV2WriteEntryHashesSetAndSortedSet(t *testing.T) {
 	expectedSortedHash := fnv.New32a()
 	_, _ = expectedSortedHash.Write(sortedValue)
 	entry := job.lookup[1]
-	if !entry.hasValueHash || entry.valueHash != expectedSortedHash.Sum32() {
+	if !entry.memberHashed() || entry.valueHash != expectedSortedHash.Sum32() {
 		t.Fatalf("sorted set lookup should contain value hash")
 	}
 }
@@ -1423,21 +1419,26 @@ func TestMergeV2ApplyLookupUpdatesSecondaryIndexes(t *testing.T) {
 
 	job := &mergeV2Job{db: db}
 
+	// testLookupEntry builds a lookup entry with its key stored in the job's
+	// arena, mirroring writeEntry's pointer-free layout.
+	testLookupEntry := func(key []byte, e mergeLookupEntry) *mergeLookupEntry {
+		e.keyOff = uint32(len(job.keyArena))
+		e.keyLen = uint32(len(key))
+		job.keyArena = append(job.keyArena, key...)
+		return &e
+	}
+
 	// Apply set lookup
-	job.applyLookup(&mergeLookupEntry{
-		hint: &HintEntry{
-			BucketId:  uint64(buckets[0].id),
-			Key:       []byte("set-key"),
-			Ds:        uint16(DataStructureSet),
-			FileID:    100,
-			DataPos:   1000,
-			Timestamp: 100,
-			TTL:       5,
-			ValueSize: 9,
-		},
-		valueHash:    setHash.Sum32(),
-		hasValueHash: true,
-	})
+	job.applyLookup(testLookupEntry([]byte("set-key"), mergeLookupEntry{
+		ds:        uint16(DataStructureSet),
+		fileID:    100,
+		dataPos:   1000,
+		timestamp: 100,
+		ttl:       5,
+		valueSize: 9,
+		bucketID:  buckets[0].id,
+		valueHash: setHash.Sum32(),
+	}))
 
 	if setRecord.FileID != 100 || setRecord.DataPos != 1000 {
 		t.Fatalf("set record not updated: %+v", setRecord)
@@ -1445,19 +1446,16 @@ func TestMergeV2ApplyLookupUpdatesSecondaryIndexes(t *testing.T) {
 
 	// Apply list lookup
 	listKeyEncoded := utils.EncodeListKey(listKey, seq)
-	job.applyLookup(&mergeLookupEntry{
-		hint: &HintEntry{
-			BucketId:  uint64(buckets[1].id),
-			Key:       listKeyEncoded,
-			Ds:        uint16(DataStructureList),
-			Flag:      DataLPushFlag,
-			FileID:    200,
-			DataPos:   2000,
-			Timestamp: 200,
-			TTL:       6,
-			ValueSize: 7,
-		},
-	})
+	job.applyLookup(testLookupEntry(listKeyEncoded, mergeLookupEntry{
+		ds:        uint16(DataStructureList),
+		flag:      DataLPushFlag,
+		fileID:    200,
+		dataPos:   2000,
+		timestamp: 200,
+		ttl:       6,
+		valueSize: 7,
+		bucketID:  buckets[1].id,
+	}))
 
 	if listRecord.FileID != 200 || listRecord.DataPos != 2000 {
 		t.Fatalf("list record not updated: %+v", listRecord)
@@ -1465,20 +1463,16 @@ func TestMergeV2ApplyLookupUpdatesSecondaryIndexes(t *testing.T) {
 
 	// Apply sorted set lookup
 	sortedKey := []byte("zset-key" + SeparatorForZSetKey + "1.5")
-	job.applyLookup(&mergeLookupEntry{
-		hint: &HintEntry{
-			BucketId:  uint64(buckets[2].id),
-			Key:       sortedKey,
-			Ds:        uint16(DataStructureSortedSet),
-			FileID:    300,
-			DataPos:   3000,
-			Timestamp: 300,
-			TTL:       7,
-			ValueSize: 13,
-		},
-		valueHash:    sortedHash.Sum32(),
-		hasValueHash: true,
-	})
+	job.applyLookup(testLookupEntry(sortedKey, mergeLookupEntry{
+		ds:        uint16(DataStructureSortedSet),
+		fileID:    300,
+		dataPos:   3000,
+		timestamp: 300,
+		ttl:       7,
+		valueSize: 13,
+		bucketID:  buckets[2].id,
+		valueHash: sortedHash.Sum32(),
+	}))
 
 	node := sortedIdx.M["zset-key"].dict[sortedHash.Sum32()]
 	if node == nil || node.record.FileID != 300 || node.record.DataPos != 3000 {
@@ -2083,6 +2077,11 @@ func TestMergeV2RewriteFileSkipsCorruptedEntries(t *testing.T) {
 
 	if err := job.rewriteFile(fid); err != nil {
 		t.Fatalf("rewriteFile: %v", err)
+	}
+
+	// Buffered writes are flushed at finalize time.
+	if err := job.outputs[0].flushWrite(); err != nil {
+		t.Fatalf("flushWrite: %v", err)
 	}
 
 	if len(mock.writes) != 1 {

@@ -310,6 +310,13 @@ func (db *DB) isPendingBtreeEntry(entry *core.Entry) bool {
 		return false
 	}
 
+	// Delete tombstones are never rewritten: the merged output represents the
+	// live state, in which the key is already absent. Keeping a tombstone would
+	// re-delete a value that a later concurrent transaction re-created.
+	if entry.Meta.Flag == DataDeleteFlag {
+		return false
+	}
+
 	r, ok := idx.Find(entry.Key)
 	if !ok {
 		return false
@@ -320,7 +327,13 @@ func (db *DB) isPendingBtreeEntry(entry *core.Entry) bool {
 		return false
 	}
 
-	if r.TxID != entry.Meta.TxID || r.Timestamp != entry.Meta.Timestamp {
+	// Hint files do not persist TxID, so an index record rebuilt after a reopen
+	// carries TxID 0 even though the on-disk entry keeps its original value.
+	// Match on timestamp in that case; otherwise require both to agree.
+	if r.Timestamp != entry.Meta.Timestamp {
+		return false
+	}
+	if r.TxID != 0 && r.TxID != entry.Meta.TxID {
 		return false
 	}
 
@@ -328,6 +341,13 @@ func (db *DB) isPendingBtreeEntry(entry *core.Entry) bool {
 }
 
 func (db *DB) isPendingSetEntry(entry *core.Entry) bool {
+	// SRem tombstones are dropped from merge outputs: the live set index no
+	// longer contains the removed member, so the compacted set state is rebuilt
+	// solely from the surviving SAdd records.
+	if entry.Meta.Flag == DataDeleteFlag {
+		return false
+	}
+
 	setIdx, exist := db.Index.Set.exist(entry.Meta.BucketId)
 	if !exist {
 		return false
@@ -342,6 +362,12 @@ func (db *DB) isPendingSetEntry(entry *core.Entry) bool {
 }
 
 func (db *DB) isPendingZSetEntry(entry *core.Entry) bool {
+	// Removal/pop/range mutations are dropped: the compacted output reflects
+	// the live skiplist, which is rebuilt from surviving ZAdd records only.
+	if entry.Meta.Flag != DataZAddFlag {
+		return false
+	}
+
 	key, score := splitStringFloat64Str(string(entry.Key), SeparatorForZSetKey)
 	sortedSetIdx, exist := db.Index.SortedSet.exist(entry.Meta.BucketId)
 	if !exist {
@@ -402,13 +428,22 @@ func (db *DB) isPendingListEntry(entry *core.Entry) bool {
 			return false
 		}
 
-		if !bytes.Equal(r.Key, entry.Key) || r.TxID != entry.Meta.TxID || r.Timestamp != entry.Meta.Timestamp {
+		if !bytes.Equal(r.Key, entry.Key) || r.Timestamp != entry.Meta.Timestamp {
+			return false
+		}
+		// Hint files omit TxID, so a rebuilt record has TxID 0; only enforce the
+		// TxID match when the index actually retained one.
+		if r.TxID != 0 && r.TxID != entry.Meta.TxID {
 			return false
 		}
 
 		return true
 	}
 
+	// Structural mutations (LPop/RPop/LRem/LTrim/LRemByIndex) and list expiry
+	// markers other than the handled case above are not rewritten: the live
+	// list index already incorporates their effects, so the compacted output
+	// only needs the surviving push records.
 	return false
 }
 
@@ -448,9 +483,14 @@ func newMergeWorker(db *DB, sm *StatusManager, config MergeConfig) *mergeWorker 
 	return &mergeWorker{
 		db:            db,
 		statusManager: sm,
-		mergeStartCh:  make(chan struct{}),
-		mergeEndCh:    make(chan error, 1),
-		config:        config,
+		// Unbuffered channels turn TriggerMerge/run into a strict rendezvous:
+		// every start signal is paired with exactly one result consumed by the
+		// caller that sent it. A buffered end channel combined with the
+		// non-blocking send in run() could drop a result and leave Merge()
+		// waiting forever on a channel that nobody will ever write to.
+		mergeStartCh: make(chan struct{}),
+		mergeEndCh:   make(chan error),
+		config:       config,
 	}
 }
 
@@ -519,10 +559,9 @@ func (mw *mergeWorker) run(ctx context.Context) {
 
 			err := mw.performMerge()
 
-			select {
-			case mw.mergeEndCh <- err:
-			default:
-			}
+			// Block until the triggering TriggerMerge call receives the result,
+			// guaranteeing one start/result pair per merge invocation.
+			mw.mergeEndCh <- err
 
 			if mw.config.EnableAutoMerge && mw.config.MergeInterval > 0 {
 				mw.ticker.Reset(mw.config.MergeInterval)
